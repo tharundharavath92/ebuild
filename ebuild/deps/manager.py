@@ -74,6 +74,22 @@ class DepsManager:
             with open(EBUILD_CONFIG_PATH, "r", encoding="utf-8") as f:
                 data = yaml.safe_load(f) or {}
 
+            if not isinstance(data, dict):
+                raise ValueError(
+                    f"{EBUILD_CONFIG_PATH} must contain a YAML mapping, "
+                    f"not {type(data).__name__}"
+                )
+
+            # An empty ``repos:`` or ``eos:`` key loads as None; treat it
+            # as empty rather than crashing every later .get() on it.
+            repos = data.get("repos")
+            if repos is None:
+                data.pop("repos", None)
+            elif isinstance(repos, dict):
+                for repo_name, repo_value in list(repos.items()):
+                    if repo_value is None:
+                        repos[repo_name] = {}
+
             # Merge missing keys from defaults. Deep-copied because setup(),
             # set_url(), set_branch() and link() mutate nested dictionaries
             # in place, and an aliased default would leak one instance's
@@ -523,32 +539,66 @@ class DepsManager:
         if current == branch:
             return
 
-        fetch = subprocess.run(
+        # setup() clones with --depth 1, which implies --single-branch:
+        # the clone's refspec only covers the branch it was cloned with,
+        # so a plain ``git fetch --all`` never brings in any other branch
+        # and the checkout below would fail. Fetch the requested name
+        # explicitly instead, first as a branch and then as a tag, and
+        # keep the fetch shallow when the clone is shallow.
+        shallow = subprocess.run(
             [
                 "git",
                 "-C",
                 str(repo_dir),
-                "fetch",
-                "--all",
+                "rev-parse",
+                "--is-shallow-repository",
             ],
             capture_output=True,
             text=True,
+        ).stdout.strip() == "true"
+
+        # Each candidate: the refspec to fetch and how to check it out.
+        # A branch gets a local branch tracking what was fetched; a tag
+        # is checked out detached, as ``git checkout <tag>`` always was.
+        candidates = (
+            (
+                f"+refs/heads/{branch}:refs/remotes/origin/{branch}",
+                ["checkout", "-B", branch, f"refs/remotes/origin/{branch}"],
+            ),
+            (
+                f"+refs/tags/{branch}:refs/tags/{branch}",
+                ["checkout", f"refs/tags/{branch}"],
+            ),
         )
 
-        if fetch.returncode != 0:
+        fetch = None
+        checkout_args: List[str] = []
+
+        for refspec, checkout_args in candidates:
+            cmd = ["git", "-C", str(repo_dir), "fetch"]
+
+            if shallow:
+                cmd.extend(["--depth", "1"])
+
+            cmd.extend(["origin", refspec])
+
+            fetch = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+            )
+
+            if fetch.returncode == 0:
+                break
+
+        if fetch is None or fetch.returncode != 0:
             raise RuntimeError(
-                f"Failed to fetch {repo_dir}: "
-                f"{fetch.stderr.strip()}"
+                f"Failed to fetch {branch} into {repo_dir}: "
+                f"{fetch.stderr.strip() if fetch else ''}"
             )
 
         checkout = subprocess.run(
-            [
-                "git",
-                "-C",
-                str(repo_dir),
-                "checkout",
-                branch,
-            ],
+            ["git", "-C", str(repo_dir), *checkout_args],
             capture_output=True,
             text=True,
         )

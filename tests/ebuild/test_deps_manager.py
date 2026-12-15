@@ -184,3 +184,98 @@ def test_setup_uses_remote_default_branch_when_unconfigured(
     assert "https://example.invalid/eos.git" in clone_command
     assert "--branch" not in clone_command
     assert "master" not in clone_command
+
+
+def _git(*args, cwd):
+    import subprocess
+
+    subprocess.run(
+        ["git", *args],
+        cwd=cwd,
+        check=True,
+        capture_output=True,
+        env={
+            "GIT_AUTHOR_NAME": "t",
+            "GIT_AUTHOR_EMAIL": "t@example.invalid",
+            "GIT_COMMITTER_NAME": "t",
+            "GIT_COMMITTER_EMAIL": "t@example.invalid",
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "HOME": str(cwd),
+            "PATH": __import__("os").environ.get("PATH", ""),
+        },
+    )
+
+
+@pytest.fixture
+def shallow_origin(tmp_path):
+    """A local origin with main, dev and an older tag on main."""
+    import shutil
+
+    if shutil.which("git") is None:
+        pytest.skip("git not installed")
+
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    _git("init", "-q", "-b", "main", cwd=origin)
+    (origin / "f").write_text("1")
+    _git("add", "f", cwd=origin)
+    _git("commit", "-q", "-m", "one", cwd=origin)
+    _git("tag", "v1", cwd=origin)
+    _git("checkout", "-q", "-b", "dev", cwd=origin)
+    (origin / "f").write_text("dev")
+    _git("commit", "-q", "-am", "dev", cwd=origin)
+    _git("checkout", "-q", "main", cwd=origin)
+    (origin / "f").write_text("2")
+    _git("commit", "-q", "-am", "two", cwd=origin)
+
+    return origin
+
+
+@pytest.mark.parametrize("target, content", [("dev", "dev"), ("v1", "1")])
+def test_setup_switches_branch_of_shallow_cached_clone(
+    isolated_deps,
+    shallow_origin,
+    target,
+    content,
+):
+    """A shallow clone is single-branch; switching must fetch the ref."""
+    manager = DepsManager()
+    url = shallow_origin.as_uri()
+
+    dest = manager.setup("eos", url=url, branch="main", shallow=True)
+    assert (dest / "f").read_text() == "2"
+
+    dest = manager.setup("eos", branch=target)
+
+    assert (dest / "f").read_text() == content
+
+
+def test_setup_reports_missing_branch(isolated_deps, shallow_origin):
+    """An unknown branch or tag raises instead of silently staying put."""
+    manager = DepsManager()
+    manager.setup("eos", url=shallow_origin.as_uri(), branch="main")
+
+    with pytest.raises(RuntimeError, match="no-such-branch"):
+        manager.setup("eos", branch="no-such-branch")
+
+
+@pytest.mark.parametrize("text", ["repos:\n", "repos:\n  eos:\n"])
+def test_load_config_tolerates_empty_keys(isolated_deps, monkeypatch, text):
+    """Empty YAML keys load as None and must not crash resolution."""
+    from ebuild.deps import manager as manager_module
+
+    manager_module.EBUILD_CONFIG_PATH.write_text(text, encoding="utf-8")
+    manager = DepsManager()
+
+    assert manager.get_repo_path("eos") is None
+    assert isinstance(manager.config["repos"]["eos"], dict)
+
+
+def test_load_config_rejects_non_mapping(isolated_deps):
+    """A config that is not a mapping fails with a clear message."""
+    from ebuild.deps import manager as manager_module
+
+    manager_module.EBUILD_CONFIG_PATH.write_text("- a\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="YAML mapping"):
+        DepsManager()
