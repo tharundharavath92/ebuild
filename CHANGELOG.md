@@ -22,6 +22,27 @@
   `cjson` (v1.7.18), `nanopb` (v0.4.9.1), `lvgl` (v9.2.2), `tinyusb` (v0.18.0), and `unity` (v2.6.1).
 
 ### Fixed
+- **C++ sources are compiled and linked with the C++ driver.** The Ninja
+  backend resolved `cxx` but never used it, so every target was linked with
+  `$cc` and any program using the C++ standard library failed with undefined
+  references (`operator new`, `__gxx_personality_v0`). `.cc`/`.cpp`/`.cxx`/
+  `.c++`/`.C` sources now compile with `$cxx`, and a target links with `$cxx`
+  when it, or a static library it depends on, has C++ sources.
+  `compile_commands.json` names the matching compiler.
+- **`depends` on a `shared_library` target links it.** Only static libraries
+  were added to an executable's link line; a shared library dependency was
+  silently dropped and the link failed. It is now a link input, which also
+  makes Ninja build it first.
+- **`ebuild setup --branch` works on a cached shallow clone.** Clones are made
+  with `--depth 1`, which implies a single branch, so the `git fetch --all`
+  before checkout never fetched the requested branch and the switch failed
+  with "pathspec did not match". The requested branch (or tag) is now fetched
+  by name, shallow when the clone is shallow.
+- **An empty `repos:` or repo entry in `~/.ebuild/config.yaml` no longer
+  crashes.** YAML loads an empty key as `null`, which raised `TypeError` /
+  `AttributeError` from every command that resolves a repo. Such keys are
+  treated as empty, and a config that is not a mapping fails with a message
+  naming the file.
 - **KiCad nets named `SCLK` are reported as an SPI clock.** In
   `KiCadParser.infer_peripheral_connections()` the I2C_SCL pattern `scl`
   was checked first and matched inside `SCLK`, so `SPI_SCLK`, `SCLK` and
