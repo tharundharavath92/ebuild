@@ -345,3 +345,111 @@ def test_archive_failure_is_reported_by_ninja(tmp_path):
     )
     assert result.returncode != 0, result.stdout + result.stderr
     assert "rcs" in result.stdout + result.stderr
+
+
+def _ninja_manifest(tmp_path, targets):
+    config = ProjectConfig(
+        name="mixed", version="1.0.0", source_dir=tmp_path, targets=targets,
+    )
+    toolchain = SimpleNamespace(cc="cc", cxx="c++", ar="ar")
+    NinjaBackend(config, tmp_path / "build", toolchain).generate()
+    return (tmp_path / "build" / "build.ninja").read_text(encoding="utf-8")
+
+
+def test_cxx_sources_compile_and_link_with_the_cxx_driver(tmp_path):
+    """C++ goes through $cxx; a C-only target still uses $cc."""
+    ninja_file = _ninja_manifest(tmp_path, [
+        TargetConfig(name="cpp", target_type="executable",
+                     sources=["main.cpp", "util.c"]),
+        TargetConfig(name="c", target_type="executable", sources=["main.c"]),
+    ])
+
+    assert "rule cxx\n  command = $cxx " in ninja_file
+    assert "main.cpp.o: cxx " in ninja_file
+    assert "cpp/util.c.o: cc " in ninja_file
+    assert "build/cpp: link_cxx " in ninja_file
+    assert "build/c: link " in ninja_file
+
+    cc_json = json.loads(
+        (tmp_path / "build" / "compile_commands.json").read_text(encoding="utf-8")
+    )
+    commands = {entry["file"]: entry["command"] for entry in cc_json}
+    assert commands["main.cpp"].startswith("c++ ")
+    assert commands["util.c"].startswith("cc ")
+
+
+def test_static_library_with_cxx_makes_dependents_link_as_cxx(tmp_path):
+    """A C executable linking a C++ archive needs the C++ runtime."""
+    ninja_file = _ninja_manifest(tmp_path, [
+        TargetConfig(name="core", target_type="static_library",
+                     sources=["core.cpp"]),
+        TargetConfig(name="app", target_type="executable",
+                     sources=["main.c"], depends=["core"]),
+    ])
+
+    assert "build/app: link_cxx " in ninja_file
+
+
+def test_executable_links_shared_library_dependency(tmp_path):
+    """depends: [<shared_library>] must put the library on the link line."""
+    ninja_file = _ninja_manifest(tmp_path, [
+        TargetConfig(name="greet", target_type="shared_library",
+                     sources=["greet.c"]),
+        TargetConfig(name="app", target_type="executable",
+                     sources=["main.c"], depends=["greet"]),
+    ])
+
+    link_line = next(
+        line for line in ninja_file.splitlines() if line.startswith("build ")
+        and line.split(":", 1)[0].endswith("/app")
+    )
+    ext = {"win32": ".dll", "darwin": ".dylib"}.get(sys.platform, ".so")
+    assert f"libgreet{ext}" in link_line
+
+
+@pytest.mark.skipif(
+    shutil.which("c++") is None or shutil.which("cc") is None,
+    reason="host C and C++ compilers required",
+)
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX executables")
+def test_cxx_and_shared_library_dependency_build_and_run(tmp_path):
+    """End-to-end: a std::vector program and a shared-library user link and run."""
+    if importlib.util.find_spec("ninja") is None:
+        pytest.skip("ninja python package not installed")
+
+    (tmp_path / "main.cpp").write_text(
+        "#include <vector>\nint main(){std::vector<int> v{1,2};"
+        "return v.size()==2?0:1;}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "greet.c").write_text("int greet(void){return 42;}\n",
+                                      encoding="utf-8")
+    (tmp_path / "use.c").write_text(
+        "int greet(void);\nint main(void){return greet()==42?0:1;}\n",
+        encoding="utf-8",
+    )
+    config = ProjectConfig(
+        name="e2e", version="1.0.0", source_dir=tmp_path,
+        targets=[
+            TargetConfig(name="hello", target_type="executable",
+                         sources=["main.cpp"]),
+            TargetConfig(name="greet", target_type="shared_library",
+                         sources=["greet.c"]),
+            TargetConfig(name="use", target_type="executable",
+                         sources=["use.c"], depends=["greet"]),
+        ],
+    )
+    toolchain = SimpleNamespace(cc=shutil.which("cc"), cxx=shutil.which("c++"),
+                                ar=shutil.which("ar") or "ar")
+    build_dir = tmp_path / "build"
+    NinjaBackend(config, build_dir, toolchain).generate()
+
+    result = subprocess.run(
+        [sys.executable, "-m", "ninja", "-f", str(build_dir / "build.ninja")],
+        cwd=tmp_path, capture_output=True, text=True,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+    for exe in ("hello", "use"):
+        run = subprocess.run([str(build_dir / exe)], capture_output=True)
+        assert run.returncode == 0, exe

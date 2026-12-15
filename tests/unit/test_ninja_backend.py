@@ -326,10 +326,14 @@ class TestInternalLibraryLinking:
 
         inputs = self._link_inputs(build_dir, "app")
         archives = [i for i in inputs if not i.endswith(".o")]
-        # Only static libraries become link inputs; a shared library or an
-        # unknown name contributes no archive.
+        # Static and shared library targets become link inputs in depends
+        # order; an unknown name contributes nothing. A shared library used
+        # to be left out, which made the link fail with undefined
+        # references to its symbols.
+        shared_ext = {"win32": ".dll", "darwin": ".dylib"}.get(sys.platform, ".so")
         assert archives == [
             escape_ninja_path(build_dir / "libbeta.a"),
+            escape_ninja_path(build_dir / f"libshared{shared_ext}"),
             escape_ninja_path(build_dir / "libalpha.a"),
         ]
 

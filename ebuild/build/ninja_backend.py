@@ -47,6 +47,20 @@ def _shared_flag() -> str:
     return "-dynamiclib" if sys.platform == "darwin" else "-shared"
 
 
+#: Source suffixes compiled with the C++ driver, compared case-insensitively.
+_CXX_SUFFIXES = {".cc", ".cpp", ".cxx", ".c++"}
+
+
+def _is_cxx_source(src) -> bool:
+    """True if *src* is a C++ translation unit by its suffix.
+
+    ``.C`` (capital) is C++ to gcc and clang while ``.c`` is C, so it is
+    matched exactly rather than case-folded.
+    """
+    suffix = Path(src).suffix
+    return suffix == ".C" or suffix.lower() in _CXX_SUFFIXES
+
+
 def escape_ninja_path(path) -> str:
     """Escape a path for use inside a Ninja build statement.
 
@@ -151,6 +165,28 @@ class NinjaBackend:
 
         return cflags
 
+    def _needs_cxx_link(self, target) -> bool:
+        """True if *target* must be linked with the C++ driver.
+
+        Linking C++ objects through the C driver omits libstdc++ (or
+        libc++), so anything using the C++ standard library fails with
+        undefined references. A target needs the C++ driver when it has a
+        C++ source itself, or depends on a static library that does: the
+        archive's C++ objects reach the final link through it.
+        """
+        if any(_is_cxx_source(src) for src in target.sources):
+            return True
+        by_name = {t.name: t for t in self.config.targets}
+        for dep_name in target.depends:
+            dep = by_name.get(dep_name)
+            if (
+                dep is not None
+                and dep.target_type == "static_library"
+                and any(_is_cxx_source(src) for src in dep.sources)
+            ):
+                return True
+        return False
+
     def _object_path(self, target, src: str) -> Path:
         """Object file path for *src* as compiled by *target*.
 
@@ -223,6 +259,15 @@ class NinjaBackend:
             )
         return objects
 
+    @staticmethod
+    def _shared_ext() -> str:
+        """File suffix of a shared library on the host platform."""
+        if sys.platform == "win32":
+            return ".dll"
+        if sys.platform == "darwin":
+            return ".dylib"
+        return ".so"
+
     def _write_ninja(self) -> None:
         """Write the build.ninja file."""
         ninja_path = self.build_dir / "build.ninja"
@@ -248,8 +293,18 @@ class NinjaBackend:
             "  depfile = $out.d",
             "  deps = gcc",
             "",
+            "rule cxx",
+            "  command = $cxx $cflags -MMD -MF $out.d -c $in -o $out",
+            "  description = CXX $out",
+            "  depfile = $out.d",
+            "  deps = gcc",
+            "",
             "rule link",
             "  command = $cc $ldflags $in -o $out $libs",
+            "  description = LINK $out",
+            "",
+            "rule link_cxx",
+            "  command = $cxx $ldflags $in -o $out $libs",
             "  description = LINK $out",
             "",
             "rule ar_rule",
@@ -268,6 +323,10 @@ class NinjaBackend:
             f"  command = $cc {_shared_flag()} $ldflags $in -o $out $libs",
             "  description = LINK_SHARED $out",
             "",
+            "rule link_shared_cxx",
+            f"  command = $cxx {_shared_flag()} $ldflags $in -o $out $libs",
+            "  description = LINK_SHARED $out",
+            "",
         ]
 
         toolchain_ldflags = self._get_toolchain_ldflags()
@@ -278,6 +337,9 @@ class NinjaBackend:
         static_lib_counts = Counter(
             t.name for t in self.config.targets if t.target_type == "static_library"
         )
+        shared_lib_counts = Counter(
+            t.name for t in self.config.targets if t.target_type == "shared_library"
+        )
 
         for target in self.config.targets:
             cflags = self._resolve_target_cflags(target)
@@ -287,8 +349,9 @@ class NinjaBackend:
             for src, obj_path in zip(target.sources, self._target_object_paths(target)):
                 obj = escape_ninja_path(obj_path)
                 obj_files.append(obj)
+                compile_rule = "cxx" if _is_cxx_source(src) else "cc"
                 lines.append(
-                    f"build {obj}: cc {escape_ninja_path(src)}"
+                    f"build {obj}: {compile_rule} {escape_ninja_path(src)}"
                 )
                 if cflags_line:
                     lines.append(cflags_line)
@@ -313,12 +376,23 @@ class NinjaBackend:
                         dep_archives.extend(
                             [escape_ninja_path(self.build_dir / f"lib{dep_name}.a")] * count
                         )
+                    # A shared_library dependency is linked by path. That
+                    # both puts it on the link line and makes Ninja build
+                    # it first; previously it was silently left out, so
+                    # the link failed with undefined references.
+                    if shared_lib_counts.get(dep_name, 0):
+                        dep_archives.append(
+                            escape_ninja_path(
+                                self.build_dir / f"lib{dep_name}{self._shared_ext()}"
+                            )
+                        )
 
                 link_inputs = obj_files + dep_archives
+                link_rule = "link_cxx" if self._needs_cxx_link(target) else "link"
                 out = escape_ninja_path(
                     executable_output_path(self.build_dir, target.name))
                 lines.append(
-                    f"build {out}: link " f"{' '.join(link_inputs)}"
+                    f"build {out}: {link_rule} " f"{' '.join(link_inputs)}"
                 )
                 if ldflags:
                     lines.append(f"  ldflags = {' '.join(ldflags)}")
@@ -327,12 +401,8 @@ class NinjaBackend:
             elif target.target_type in ("static_library", "shared_library"):
                 if target.target_type == "static_library":
                     ext = ".a"
-                elif sys.platform == "win32":
-                    ext = ".dll"
-                elif sys.platform == "darwin":
-                    ext = ".dylib"
                 else:
-                    ext = ".so"
+                    ext = self._shared_ext()
                 out = escape_ninja_path(self.build_dir / f"lib{target.name}{ext}")
 
                 if target.target_type == "static_library":
@@ -352,7 +422,10 @@ class NinjaBackend:
                             for lib in pkg.libraries:
                                 libs.append(f"-l{lib}")
 
-                    lines.append(f"build {out}: link_shared " f"{' '.join(obj_files)}")
+                    shared_rule = (
+                        "link_shared_cxx" if self._needs_cxx_link(target) else "link_shared"
+                    )
+                    lines.append(f"build {out}: {shared_rule} " f"{' '.join(obj_files)}")
                     if ldflags:
                         lines.append(f"  ldflags = {' '.join(ldflags)}")
                     if libs:
@@ -375,9 +448,10 @@ class NinjaBackend:
                 # A source shared by two targets yields two entries, which the
                 # compilation database format allows. The -o keeps them
                 # distinguishable, and matches what ninja actually runs.
+                compiler = self.toolchain.cxx if _is_cxx_source(src) else self.toolchain.cc
                 commands.append({
                     "directory": source_dir,
-                    "command": f"{self.toolchain.cc}{flags_str} -c {src} -o {obj}",
+                    "command": f"{compiler}{flags_str} -c {src} -o {obj}",
                     "file": src,
                 })
 
